@@ -46,6 +46,12 @@
       "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192" }]
     },
     {
+      "name": "اسکول اور صبح کا الارم",
+      "short_name": "الارم",
+      "url": "./index.html#alarms",
+      "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192" }]
+    },
+    {
       "name": "ڈیجیٹل تسبیح",
       "short_name": "تسبیح",
       "url": "./index.html#tasbih",

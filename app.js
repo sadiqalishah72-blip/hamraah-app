@@ -157,19 +157,42 @@
         { id: uid(), name: 'آٹا', qty: '10 کلو', category: 'راشن', bought: false },
         { id: uid(), name: 'ٹماٹر اور پیاز', qty: '2 کلو', category: 'سبزی و پھل', bought: false },
         { id: uid(), name: 'چائے کی پتی', qty: '1 پیکٹ', category: 'راشن', bought: true }
-      ]
+      ],
+      alarmSettings: {
+        enabled: true,
+        sound: 'school-bell',
+        volume: 100,
+        speak: true,
+        repeat: true
+      },
+      alarms: [
+        { id: 'al_wake', title: 'صبح جاگنے کا وقت ہے', time: '06:30', days: [1, 2, 3, 4, 5, 6], enabled: true, category: 'morning' },
+        { id: 'al_school', title: 'سکول جانے کا وقت ہو گیا ہے', time: '07:30', days: [1, 2, 3, 4, 5, 6], enabled: true, category: 'school' },
+        { id: 'al_p1', title: 'پہلا پیریڈ شروع ہو گیا ہے', time: '08:00', days: [1, 2, 3, 4, 5, 6], enabled: true, category: 'period' },
+        { id: 'al_p2', title: 'دوسرا پیریڈ شروع ہو گیا ہے', time: '08:40', days: [1, 2, 3, 4, 5, 6], enabled: true, category: 'period' },
+        { id: 'al_p3', title: 'تیسرا پیریڈ شروع ہو گیا ہے', time: '09:20', days: [1, 2, 3, 4, 5, 6], enabled: true, category: 'period' },
+        { id: 'al_break', title: 'بریک (ریسس) کا وقت ہو گیا ہے', time: '10:00', days: [1, 2, 3, 4, 5, 6], enabled: true, category: 'break' }
+      ],
+      reminders: []
     };
   }
 
   function loadState() {
+    const def = getDefaultState();
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        return { ...getDefaultState(), ...parsed };
+        return {
+          ...def,
+          ...parsed,
+          alarmSettings: { ...def.alarmSettings, ...(parsed.alarmSettings || {}) },
+          alarms: Array.isArray(parsed.alarms) ? parsed.alarms : def.alarms,
+          reminders: Array.isArray(parsed.reminders) ? parsed.reminders : []
+        };
       }
     } catch (_) {}
-    return getDefaultState();
+    return def;
   }
 
   function saveState() {
@@ -196,7 +219,7 @@
   let taskSearch = '';
   let expenseSubTab = 'budget';
   let expenseFilter = 'all';
-  let routineSubTab = 'prayers';
+  let routineSubTab = 'alarms';
   let notesSubTab = 'notes';
   let noteSearch = '';
   let editingNoteId = null;
@@ -492,30 +515,116 @@
     } catch (_) {}
   }
 
-  function playGentleChime() {
+  const WEEKDAY_LABELS = [
+    { d: 1, short: 'پیر' },
+    { d: 2, short: 'منگل' },
+    { d: 3, short: 'بدھ' },
+    { d: 4, short: 'جمعرات' },
+    { d: 5, short: 'جمعہ' },
+    { d: 6, short: 'ہفتہ' },
+    { d: 0, short: 'اتوار' }
+  ];
+
+  let activeAlarmLoop = null;
+  let firedAlarmKeys = new Set();
+  let wakeLockSentinel = null;
+  let wakeLockWanted = false;
+  let newAlarmDays = [1, 2, 3, 4, 5, 6];
+
+  function getAlarmVol() {
+    const v = Number(state.alarmSettings?.volume);
+    return Number.isFinite(v) ? Math.max(0.1, Math.min(1, v / 100)) : 1;
+  }
+
+  function playAlarmSound(styleOverride, volOverride) {
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return;
       if (!audioCtx) audioCtx = new AC();
       if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+
+      const style = styleOverride || state.alarmSettings?.sound || 'school-bell';
+      const vol = typeof volOverride === 'number' ? volOverride : getAlarmVol();
       const now = audioCtx.currentTime;
-      [523.25, 659.25, 783.99].forEach((freq, i) => {
-        const osc = audioCtx.createOscillator();
-        const gain = audioCtx.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(freq, now + i * 0.14);
-        gain.gain.setValueAtTime(0.001, now + i * 0.14);
-        gain.gain.exponentialRampToValueAtTime(0.18, now + i * 0.14 + 0.03);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.14 + 0.42);
-        osc.connect(gain);
-        gain.connect(audioCtx.destination);
-        osc.start(now + i * 0.14);
-        osc.stop(now + i * 0.14 + 0.45);
-      });
+
+      // Compressor boosts perceived loudness cleanly without harsh clipping
+      const comp = audioCtx.createDynamicsCompressor();
+      comp.threshold.setValueAtTime(-16, now);
+      comp.knee.setValueAtTime(12, now);
+      comp.ratio.setValueAtTime(8, now);
+      comp.attack.setValueAtTime(0.002, now);
+      comp.release.setValueAtTime(0.15, now);
+
+      const master = audioCtx.createGain();
+      master.gain.setValueAtTime(Math.min(1.0, vol * 0.95), now);
+      comp.connect(master);
+      master.connect(audioCtx.destination);
+
+      if (style === 'school-bell') {
+        // Metallic rapid-striking classic school bell (two bursts)
+        for (let burst = 0; burst < 2; burst++) {
+          const bStart = now + burst * 0.72;
+          for (let strike = 0; strike < 10; strike++) {
+            const t = bStart + strike * 0.055;
+            [1180, 1770, 2650].forEach((freq, idx) => {
+              const osc = audioCtx.createOscillator();
+              const g = audioCtx.createGain();
+              osc.type = idx === 0 ? 'triangle' : 'sine';
+              osc.frequency.setValueAtTime(freq, t);
+              const peak = idx === 0 ? 0.52 : idx === 1 ? 0.34 : 0.22;
+              g.gain.setValueAtTime(0.001, t);
+              g.gain.linearRampToValueAtTime(peak, t + 0.006);
+              g.gain.exponentialRampToValueAtTime(0.001, t + 0.085);
+              osc.connect(g);
+              g.connect(comp);
+              osc.start(t);
+              osc.stop(t + 0.095);
+            });
+          }
+        }
+      } else if (style === 'loud-alarm') {
+        // Sharp high-visibility wake-up alarm beeps
+        for (let i = 0; i < 6; i++) {
+          const t = now + i * 0.22;
+          const osc = audioCtx.createOscillator();
+          const g = audioCtx.createGain();
+          osc.type = 'sawtooth';
+          osc.frequency.setValueAtTime(i % 2 === 0 ? 960 : 1280, t);
+          g.gain.setValueAtTime(0.001, t);
+          g.gain.linearRampToValueAtTime(0.42, t + 0.01);
+          g.gain.setValueAtTime(0.42, t + 0.13);
+          g.gain.exponentialRampToValueAtTime(0.001, t + 0.17);
+          osc.connect(g);
+          g.connect(comp);
+          osc.start(t);
+          osc.stop(t + 0.18);
+        }
+      } else {
+        // Gentle chime (louder with compressor)
+        [523.25, 659.25, 783.99, 1046.5].forEach((freq, i) => {
+          const t = now + i * 0.14;
+          const osc = audioCtx.createOscillator();
+          const g = audioCtx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(freq, t);
+          g.gain.setValueAtTime(0.001, t);
+          g.gain.exponentialRampToValueAtTime(0.38, t + 0.02);
+          g.gain.exponentialRampToValueAtTime(0.001, t + 0.48);
+          osc.connect(g);
+          g.connect(comp);
+          osc.start(t);
+          osc.stop(t + 0.5);
+        });
+      }
     } catch (_) {}
   }
 
+  function playGentleChime() {
+    playAlarmSound();
+  }
+
   function speakReminder(message) {
+    if (state.alarmSettings && state.alarmSettings.speak === false) return;
     if (!('speechSynthesis' in window)) return;
     try {
       const synth = window.speechSynthesis;
@@ -530,13 +639,227 @@
       } else {
         utterance.lang = hasUrduScript ? 'ur-PK' : 'en-US';
       }
-      utterance.rate = 0.95;
+      utterance.volume = getAlarmVol();
+      utterance.rate = 0.94;
       utterance.pitch = 1.0;
 
       synth.cancel();
       synth.speak(utterance);
     } catch (_) {}
   }
+
+  function stopLoudAlarmLoop() {
+    if (activeAlarmLoop) {
+      clearInterval(activeAlarmLoop);
+      activeAlarmLoop = null;
+    }
+    try { if ('speechSynthesis' in window) window.speechSynthesis.cancel(); } catch (_) {}
+  }
+
+  function fireAlarmRingCycle(spokenMessage) {
+    playAlarmSound();
+    if (navigator.vibrate) try { navigator.vibrate([300, 120, 300, 120, 300]); } catch (_) {}
+    setTimeout(() => speakReminder(spokenMessage), 1450);
+  }
+
+  function startLoudAlarmLoop(spokenMessage, subtitleText, alarmId = null) {
+    stopLoudAlarmLoop();
+    fireAlarmRingCycle(spokenMessage);
+    showBrowserNotification('ہمراہ — الارم / گھنٹی', spokenMessage);
+
+    if (state.alarmSettings?.repeat !== false) {
+      let rounds = 0;
+      activeAlarmLoop = setInterval(() => {
+        rounds += 1;
+        if (rounds >= 12) { stopLoudAlarmLoop(); return; }
+        fireAlarmRingCycle(spokenMessage);
+      }, 4800);
+    }
+
+    openModal({
+      title: '🔔 الارم بج رہا ہے!',
+      bodyHTML: `
+        <div style="text-align:center;padding:8px 0;">
+          <div class="reminder-hero-icon ringing">${ICONS.bell}</div>
+          <div class="text-lg font-bold" style="color:var(--fg);margin-bottom:6px;">${esc(spokenMessage)}</div>
+          <div class="text-xs muted">${esc(subtitleText || '')}</div>
+        </div>
+      `,
+      actions: [
+        {
+          label: '5 منٹ اسنوز',
+          className: 'btn btn-outline btn-sm',
+          onClick: () => {
+            stopLoudAlarmLoop();
+            createReminderFromParsed({
+              delayMs: 5 * 60 * 1000,
+              valueNum: 5,
+              unitLabel: 'منٹ',
+              message: spokenMessage,
+              spokenMessage,
+              remindAt: Date.now() + 5 * 60 * 1000
+            }, spokenMessage);
+          }
+        },
+        {
+          label: 'الارم بند کریں',
+          className: 'btn btn-danger btn-sm',
+          onClick: () => {
+            stopLoudAlarmLoop();
+          }
+        }
+      ]
+    });
+  }
+
+  async function toggleWakeLock() {
+    if (!('wakeLock' in navigator)) {
+      showToast('یہ فیچر آپ کے براؤزر میں دستیاب نہیں', '!');
+      return;
+    }
+    try {
+      if (wakeLockSentinel) {
+        wakeLockWanted = false;
+        await wakeLockSentinel.release();
+        wakeLockSentinel = null;
+        showToast('اسکرین نارمل موڈ میں آ گئی', '•');
+      } else {
+        wakeLockWanted = true;
+        wakeLockSentinel = await navigator.wakeLock.request('screen');
+        wakeLockSentinel.addEventListener('release', () => {
+          wakeLockSentinel = null;
+          if (currentView === 'routine' && routineSubTab === 'alarms') renderMain();
+        });
+        showToast('اسکرین جاگتی رہے گی — گھنٹی وقت پر بجے گی!');
+      }
+      if (currentView === 'routine' && routineSubTab === 'alarms') renderMain();
+    } catch (_) {
+      wakeLockWanted = false;
+      showToast('اسکرین لاک آن نہیں ہو سکا', '!');
+    }
+  }
+
+  document.addEventListener('visibilitychange', async () => {
+    if (wakeLockWanted && document.visibilityState === 'visible' && 'wakeLock' in navigator && !wakeLockSentinel) {
+      try { wakeLockSentinel = await navigator.wakeLock.request('screen'); } catch (_) {}
+    }
+  });
+
+  function formatTime12h(hhmm) {
+    if (!hhmm || !hhmm.includes(':')) return hhmm || '';
+    const [hStr, mStr] = hhmm.split(':');
+    const h = Number(hStr);
+    const suffix = h >= 12 ? 'شام' : 'صبح';
+    const h12 = h % 12 === 0 ? 12 : h % 12;
+    return `${h12}:${mStr} ${suffix}`;
+  }
+
+  function formatDaysShort(days) {
+    if (!Array.isArray(days) || days.length === 0) return 'کوئی دن نہیں';
+    if (days.length === 7) return 'ہر روز';
+    if (days.length === 6 && !days.includes(0)) return 'پیر تا ہفتہ';
+    return WEEKDAY_LABELS.filter((w) => days.includes(w.d)).map((w) => w.short).join('، ');
+  }
+
+  function getNextAlarmInfo() {
+    if (state.alarmSettings?.enabled === false) return null;
+    const alarms = (state.alarms || []).filter((a) => a.enabled && a.time && Array.isArray(a.days) && a.days.length);
+    if (!alarms.length) return null;
+    const now = new Date();
+    let best = null;
+    for (const alarm of alarms) {
+      const [hh, mm] = alarm.time.split(':').map(Number);
+      for (let offset = 0; offset <= 7; offset++) {
+        const cand = new Date(now);
+        cand.setDate(now.getDate() + offset);
+        cand.setHours(hh, mm, 0, 0);
+        if (cand <= now) continue;
+        if (!alarm.days.includes(cand.getDay())) continue;
+        const diffMs = cand - now;
+        if (!best || diffMs < best.diffMs) {
+          best = { alarm, diffMs, isToday: offset === 0, at: cand };
+        }
+        break;
+      }
+    }
+    return best;
+  }
+
+  function checkDailyAlarms() {
+    if (state.alarmSettings?.enabled === false) return;
+    const alarms = state.alarms || [];
+    if (!alarms.length) return;
+    const now = new Date();
+    const day = now.getDay();
+    const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const today = todayKey();
+    // Only trigger in the first 30 seconds of the matching minute
+    if (now.getSeconds() > 30) return;
+    for (const alarm of alarms) {
+      if (!alarm.enabled || alarm.time !== hhmm) continue;
+      if (!Array.isArray(alarm.days) || !alarm.days.includes(day)) continue;
+      const key = `${today}_${alarm.id}_${alarm.time}`;
+      if (firedAlarmKeys.has(key)) continue;
+      firedAlarmKeys.add(key);
+      startLoudAlarmLoop(alarm.title, `مقررہ وقت: ${formatTime12h(alarm.time)}`, alarm.id);
+      break;
+    }
+  }
+
+  function generateSchoolTimetable({ startTime, periodMins, count, breakAfter, breakMins, morningWake, schoolGo }) {
+    const [sh, sm] = String(startTime || '08:00').split(':').map(Number);
+    const toHHMM = (totalMins) => {
+      const m = ((totalMins % 1440) + 1440) % 1440;
+      return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+    };
+    const startTotal = sh * 60 + sm;
+    const days = [1, 2, 3, 4, 5, 6]; // پیر تا ہفتہ
+    const urduOrd = ['پہلا', 'دوسرا', 'تیسرا', 'چوتھا', 'پانچواں', 'چھٹا', 'ساتواں', 'آٹھواں', 'نواں', 'دسواں'];
+    const generated = [];
+
+    if (morningWake) {
+      generated.push({ id: uid(), title: 'صبح جاگنے کا وقت ہے', time: toHHMM(startTotal - 90), days, enabled: true, category: 'morning' });
+    }
+    if (schoolGo) {
+      generated.push({ id: uid(), title: 'سکول جانے کا وقت ہو گیا ہے', time: toHHMM(startTotal - 30), days, enabled: true, category: 'school' });
+    }
+
+    let cursor = startTotal;
+    for (let i = 1; i <= count; i++) {
+      generated.push({
+        id: uid(),
+        title: `${urduOrd[i - 1] || i} پیریڈ شروع ہو گیا ہے`,
+        time: toHHMM(cursor),
+        days,
+        enabled: true,
+        category: 'period'
+      });
+      cursor += periodMins;
+      if (breakAfter > 0 && i === breakAfter && breakMins > 0) {
+        generated.push({
+          id: uid(),
+          title: 'بریک (ریسس) کا وقت ہو گیا ہے',
+          time: toHHMM(cursor),
+          days,
+          enabled: true,
+          category: 'break'
+        });
+        cursor += breakMins;
+      }
+    }
+    generated.push({
+      id: uid(),
+      title: 'چھٹی کا وقت ہو گیا ہے',
+      time: toHHMM(cursor),
+      days,
+      enabled: true,
+      category: 'school'
+    });
+    return generated;
+  }
+
+  // Run daily alarm checker every second
+  setInterval(checkDailyAlarms, 1000);
 
   function showBrowserNotification(title, body) {
     if (!('Notification' in window) || Notification.permission !== 'granted') return;
@@ -705,7 +1028,7 @@
     armReminderTimer(reminder);
     renderActiveRemindersStrip();
     ensureReminderTicker();
-    showToast(`⏰ ${parsed.valueNum} ${parsed.unitLabel} بعد یاد دہانی لگا دی گئی!`, '⏰');
+    showToast(`${parsed.valueNum} ${parsed.unitLabel} بعد یاد دہانی لگا دی گئی!`, '⏰');
     return reminder;
   }
 
@@ -927,6 +1250,35 @@
           </form>
           <div class="text-xs muted" style="margin-top:6px;">ٹپ: لکھ کر یا مائیک دبا کر کہیں "5 سیکنڈ بعد..." یا "پانچ منٹ بعد..." — وقت پر آواز کے ساتھ یاد دلایا جائے گا!</div>
         </section>
+
+        ${(() => {
+          const next = getNextAlarmInfo();
+          if (!next) return `
+            <section class="next-alarm-card">
+              <div>
+                <div class="text-xs muted">اسکول پیریڈز اور صبح کا الارم</div>
+                <div class="text-sm font-bold">کوئی فعال الارم نہیں ہے</div>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" data-action="open-alarms">الارم سیٹ کریں</button>
+            </section>
+          `;
+          const minsLeft = Math.max(1, Math.round(next.diffMs / 60000));
+          const hrsLeft = Math.floor(minsLeft / 60);
+          const remM = minsLeft % 60;
+          const remainLabel = hrsLeft > 0 ? `${hrsLeft} گھنٹہ ${remM} منٹ بعد` : `${minsLeft} منٹ بعد`;
+          return `
+            <section class="next-alarm-card">
+              <div style="min-width:0;flex:1;">
+                <div class="text-xs muted">🔔 اگلا الارم / پیریڈ (${next.isToday ? 'آج' : 'آنے والا'}) • ${remainLabel}</div>
+                <div class="text-sm font-bold truncate" style="margin-top:2px;">${esc(next.alarm.title)}</div>
+              </div>
+              <div class="row-nowrap" style="gap:8px;flex-shrink:0;">
+                <span class="alarm-time-badge">${formatTime12h(next.alarm.time)}</span>
+                <button type="button" class="btn btn-outline btn-sm" data-action="open-alarms">شیڈول</button>
+              </div>
+            </section>
+          `;
+        })()}
 
         <section class="grid grid-split">
           <div class="card">
@@ -1271,11 +1623,133 @@
 
         <div class="scroll-chips">
           ${[
+            { id: 'alarms', label: 'اسکول و الارم' },
             { id: 'prayers', label: 'نماز اور عادات' },
             { id: 'tasbih', label: 'ڈیجیٹل تسبیح' },
             { id: 'water', label: 'پانی اور صحت' }
           ].map((t) => `<button type="button" class="chip ${routineSubTab === t.id ? 'active' : ''}" data-action="routine-tab" data-value="${t.id}">${t.label}</button>`).join('')}
         </div>
+
+        ${routineSubTab === 'alarms' ? (() => {
+          const aset = state.alarmSettings || { enabled: true, sound: 'school-bell', volume: 100, speak: true, repeat: true };
+          const sortedAlarms = [...(state.alarms || [])].sort((a, b) => String(a.time).localeCompare(String(b.time)));
+          return `
+            <div class="stack-md">
+              <!-- Loudness & Sound Controls -->
+              <div class="card stack-sm">
+                <div class="row-between">
+                  <div>
+                    <h2 class="text-base font-bold" style="margin:0;">تیز آواز اور گھنٹی کی سیٹنگز</h2>
+                    <p class="text-xs muted" style="margin:2px 0 0;">صبح سکول جانے اور ہر پیریڈ کے وقت تیز گھنٹی + اردو آواز میں یاد دہانی۔</p>
+                  </div>
+                  <label class="toggle-switch" title="تمام الارم آن / آف">
+                    <input type="checkbox" id="alarm-master-toggle" ${aset.enabled !== false ? 'checked' : ''} />
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+
+                <div class="row-wrap">
+                  ${[
+                    { id: 'school-bell', label: '🔔 تیز اسکول گھنٹی' },
+                    { id: 'loud-alarm', label: '🚨 تیز الارم سائرن' },
+                    { id: 'chime', label: '🎵 نرم گھنٹی' }
+                  ].map((s) => `<button type="button" class="chip ${aset.sound === s.id ? 'active' : ''}" data-action="set-alarm-sound" data-value="${s.id}">${s.label}</button>`).join('')}
+                </div>
+
+                <div class="volume-row">
+                  <span class="text-xs muted" style="white-space:nowrap;">آواز:</span>
+                  <input type="range" id="alarm-volume-range" min="20" max="100" step="5" value="${Number(aset.volume) || 100}" />
+                  <span id="alarm-volume-readout" class="text-xs font-bold tabular" style="min-width:38px;text-align:left;" dir="ltr">${Number(aset.volume) || 100}%</span>
+                </div>
+
+                <div class="row-wrap">
+                  <button type="button" class="btn btn-primary btn-sm" data-action="test-loud-alarm">${ICONS.volume}<span>تیز گھنٹی ٹیسٹ کریں</span></button>
+                  <button type="button" class="btn btn-outline btn-sm" data-action="toggle-wakelock">${wakeLockSentinel ? '🟢 اسکرین کھلی ہے (بند کریں)' : '📱 اسکرین جاگتی رکھیں'}</button>
+                  <button type="button" class="chip ${aset.repeat !== false ? 'active' : ''}" data-action="toggle-alarm-repeat">${aset.repeat !== false ? 'دہرانا: آن' : 'دہرانا: آف'}</button>
+                </div>
+
+                <div class="text-xs muted" style="padding-top:6px;border-top:1px solid var(--card-border);">
+                  <strong>اہم مشورہ:</strong> فون کی میڈیا/رنگ والیم فل رکھیں۔ ویب ایپ ہونے کی وجہ سے مقررہ وقت پر پکی گھنٹی کے لیے ایپ اسکرین پر کھلی رکھیں (<strong>"اسکرین جاگتی رکھیں"</strong> بٹن آن کر سکتے ہیں)۔
+                </div>
+              </div>
+
+              <!-- 1-Click Pakistani School Timetable Generator -->
+              <form id="school-gen-form" class="card card-compact stack-sm">
+                <div class="row-between">
+                  <h2 class="text-base font-bold" style="margin:0;">⚡ خودکار اسکول پیریڈز شیڈول بنائیں</h2>
+                  <span class="badge badge-primary">پیر تا ہفتہ</span>
+                </div>
+                <div class="grid grid-auto-4">
+                  <div>
+                    <label class="field-label" for="sg-start">پہلا پیریڈ وقت</label>
+                    <input id="sg-start" class="input input-sm tabular" type="time" value="08:00" required />
+                  </div>
+                  <div>
+                    <label class="field-label" for="sg-len">پیریڈ (منٹ)</label>
+                    <input id="sg-len" class="input input-sm tabular" type="number" min="15" max="120" value="40" required />
+                  </div>
+                  <div>
+                    <label class="field-label" for="sg-count">کل پیریڈز</label>
+                    <input id="sg-count" class="input input-sm tabular" type="number" min="1" max="10" value="6" required />
+                  </div>
+                  <div>
+                    <label class="field-label" for="sg-break-after">بریک کس کے بعد؟</label>
+                    <input id="sg-break-after" class="input input-sm tabular" type="number" min="0" max="9" value="3" />
+                  </div>
+                </div>
+                <div class="row-between">
+                  <div class="row-wrap">
+                    <label class="text-xs muted row-nowrap" style="gap:5px;">
+                      <span>بریک (منٹ):</span>
+                      <input id="sg-break-mins" class="input input-sm tabular" style="width:68px;" type="number" min="0" max="60" value="20" />
+                    </label>
+                    <label class="text-xs row-nowrap" style="gap:5px;cursor:pointer;">
+                      <input type="checkbox" id="sg-morning" checked />
+                      <span>صبح جاگنے و سکول جانے کا الارم</span>
+                    </label>
+                  </div>
+                  <button type="submit" class="btn btn-primary btn-sm">پورا شیڈول بنائیں</button>
+                </div>
+              </form>
+
+              <!-- Add Single Custom Alarm -->
+              <form id="add-alarm-form" class="card card-compact stack-sm">
+                <div class="text-sm font-bold">نیا ذاتی الارم یا پیریڈ شامل کریں</div>
+                <div class="form-row">
+                  <input id="alarm-title" class="input grow" type="text" placeholder="مثلاً: ریاضی کا پیریڈ / سکول وین کا وقت" required />
+                  <input id="alarm-time" class="input auto tabular" type="time" value="07:30" required />
+                  <button type="submit" class="btn btn-primary auto">${ICONS.plus}<span>شامل کریں</span></button>
+                </div>
+                <div class="row-wrap" style="gap:6px;">
+                  ${WEEKDAY_LABELS.map((w) => `<button type="button" class="day-chip ${newAlarmDays.includes(w.d) ? 'active' : ''}" data-action="toggle-new-alarm-day" data-value="${w.d}">${w.short}</button>`).join('')}
+                </div>
+              </form>
+
+              <!-- Saved Alarms List -->
+              <div class="stack-sm">
+                ${sortedAlarms.length === 0 ? `<div class="card empty-state">ابھی کوئی الارم شامل نہیں۔ اوپر سے نیا الارم یا خودکار اسکول شیڈول بنائیں۔</div>` : sortedAlarms.map((a) => `
+                  <div class="alarm-card ${a.enabled ? '' : 'disabled'}">
+                    <div style="min-width:0;flex:1;">
+                      <div class="row-wrap" style="gap:8px;">
+                        <span class="alarm-time-badge">${formatTime12h(a.time)}</span>
+                        <span class="text-sm font-bold truncate">${esc(a.title)}</span>
+                      </div>
+                      <div class="text-xs muted" style="margin-top:3px;">${formatDaysShort(a.days)}</div>
+                    </div>
+                    <div class="row-nowrap" style="gap:6px;flex-shrink:0;">
+                      <button type="button" class="icon-action" data-action="ring-alarm-now" data-id="${a.id}" title="ابھی ٹیسٹ کریں">${ICONS.volume}</button>
+                      <label class="toggle-switch" title="آن / آف">
+                        <input type="checkbox" data-action="toggle-alarm-item" data-id="${a.id}" ${a.enabled ? 'checked' : ''} />
+                        <span class="toggle-slider"></span>
+                      </label>
+                      <button type="button" class="icon-action delete" data-action="delete-alarm" data-id="${a.id}" aria-label="حذف">${ICONS.trash}</button>
+                    </div>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          `;
+        })() : ''}
 
         ${routineSubTab === 'prayers' ? `
           <div class="grid grid-split">
@@ -1554,6 +2028,52 @@
     switch (action) {
       case 'navigate': navigate(view); break;
       case 'open-tasbih': routineSubTab = 'tasbih'; navigate('routine'); break;
+      case 'open-alarms': routineSubTab = 'alarms'; navigate('routine'); break;
+      case 'set-alarm-sound':
+        if (!state.alarmSettings) state.alarmSettings = { enabled: true, sound: 'school-bell', volume: 100, speak: true, repeat: true };
+        state.alarmSettings.sound = value;
+        saveState();
+        unlockAudioAndSpeech();
+        playAlarmSound(value);
+        renderMain();
+        break;
+      case 'test-loud-alarm':
+        unlockAudioAndSpeech();
+        startLoudAlarmLoop('یہ تیز گھنٹی اور آواز کا ٹیسٹ ہے! اب سکول جانے یا پیریڈ کا وقت ہو گیا ہے۔', 'ٹیسٹ موڈ — بند کرنے کے لیے نیچے بٹن دبائیں');
+        break;
+      case 'toggle-wakelock':
+        toggleWakeLock();
+        break;
+      case 'toggle-alarm-repeat':
+        if (!state.alarmSettings) state.alarmSettings = { enabled: true, sound: 'school-bell', volume: 100, speak: true, repeat: true };
+        state.alarmSettings.repeat = state.alarmSettings.repeat === false;
+        saveState();
+        renderMain();
+        break;
+      case 'toggle-new-alarm-day': {
+        const dNum = Number(value);
+        const idx = newAlarmDays.indexOf(dNum);
+        if (idx >= 0) { if (newAlarmDays.length > 1) newAlarmDays.splice(idx, 1); }
+        else newAlarmDays.push(dNum);
+        renderMain();
+        break;
+      }
+      case 'ring-alarm-now': {
+        const a = (state.alarms || []).find((x) => x.id === id);
+        if (a) {
+          unlockAudioAndSpeech();
+          startLoudAlarmLoop(a.title, `مقررہ وقت: ${formatTime12h(a.time)} (ٹیسٹ)`, a.id);
+        }
+        break;
+      }
+      case 'delete-alarm':
+        state.alarms = (state.alarms || []).filter((x) => x.id !== id);
+        saveState();
+        showToast('الارم حذف ہو گیا', '•');
+        renderMain();
+        break;
+      case 'toggle-alarm-item':
+        break;
       case 'install-app': triggerInstall(); break;
       case 'set-theme': applyTheme(value); renderMain(); showToast('تھیم تبدیل ہو گئی'); break;
       case 'voice-input': startVoiceInput(target.dataset.input, target.dataset.form); break;
@@ -1709,7 +2229,43 @@
 
   document.addEventListener('submit', (e) => {
     const id = e.target.id;
-    if (id === 'quick-task-form') {
+    if (id === 'school-gen-form') {
+      e.preventDefault();
+      unlockAudioAndSpeech();
+      const startTime = document.getElementById('sg-start').value || '08:00';
+      const periodMins = Math.max(15, Math.min(120, Number(document.getElementById('sg-len').value) || 40));
+      const count = Math.max(1, Math.min(10, Number(document.getElementById('sg-count').value) || 6));
+      const breakAfter = Math.max(0, Math.min(9, Number(document.getElementById('sg-break-after').value) || 0));
+      const breakMins = Math.max(0, Math.min(60, Number(document.getElementById('sg-break-mins').value) || 0));
+      const includeMorning = document.getElementById('sg-morning').checked;
+      state.alarms = generateSchoolTimetable({
+        startTime, periodMins, count, breakAfter, breakMins,
+        morningWake: includeMorning, schoolGo: includeMorning
+      });
+      saveState();
+      showToast(`پورا اسکول شیڈول (${state.alarms.length} گھنٹیاں) تیار ہو گیا!`, '🔔');
+      renderMain();
+      return;
+    } else if (id === 'add-alarm-form') {
+      e.preventDefault();
+      unlockAudioAndSpeech();
+      const title = document.getElementById('alarm-title').value.trim();
+      const time = document.getElementById('alarm-time').value;
+      if (!title || !time) return;
+      if (!Array.isArray(state.alarms)) state.alarms = [];
+      state.alarms.push({
+        id: uid(),
+        title,
+        time,
+        days: [...newAlarmDays],
+        enabled: true,
+        category: 'custom'
+      });
+      saveState();
+      showToast(`الارم (${formatTime12h(time)}) محفوظ ہو گیا!`, '🔔');
+      renderMain();
+      return;
+    } else if (id === 'quick-task-form') {
       e.preventDefault();
       const input = document.getElementById('quick-task-input');
       const title = input.value.trim();
@@ -1802,7 +2358,14 @@
   });
 
   document.addEventListener('input', (e) => {
-    if (e.target.id === 'task-search-input') {
+    if (e.target.id === 'alarm-volume-range') {
+      const val = Number(e.target.value) || 100;
+      if (!state.alarmSettings) state.alarmSettings = { enabled: true, sound: 'school-bell', volume: 100, speak: true, repeat: true };
+      state.alarmSettings.volume = val;
+      saveState();
+      const rd = document.getElementById('alarm-volume-readout');
+      if (rd) rd.textContent = `${val}%`;
+    } else if (e.target.id === 'task-search-input') {
       taskSearch = e.target.value;
       const pos = e.target.selectionStart;
       renderMain();
@@ -1818,7 +2381,21 @@
   });
 
   document.addEventListener('change', (e) => {
-    if (e.target.id === 'tasbih-target-select') {
+    if (e.target.id === 'alarm-master-toggle') {
+      if (!state.alarmSettings) state.alarmSettings = { enabled: true, sound: 'school-bell', volume: 100, speak: true, repeat: true };
+      state.alarmSettings.enabled = !!e.target.checked;
+      saveState();
+      showToast(state.alarmSettings.enabled ? 'تمام الارم آن ہو گئے' : 'تمام الارم عارضی طور پر بند');
+      renderMain();
+    } else if (e.target.dataset?.action === 'toggle-alarm-item') {
+      const a = (state.alarms || []).find((x) => x.id === e.target.dataset.id);
+      if (a) {
+        a.enabled = !!e.target.checked;
+        saveState();
+        showToast(a.enabled ? `الارم (${formatTime12h(a.time)}) آن ہو گیا` : 'الارم بند کر دیا گیا', '•');
+        renderMain();
+      }
+    } else if (e.target.id === 'tasbih-target-select') {
       state.tasbih.target = Number(e.target.value) || 33;
       saveState(); renderMain();
     } else if (e.target.id === 'import-backup-input') {
@@ -1878,6 +2455,9 @@
     const h = (window.location.hash || '').replace('#', '');
     if (h === 'tasbih') {
       routineSubTab = 'tasbih';
+      currentView = 'routine';
+    } else if (h === 'alarms') {
+      routineSubTab = 'alarms';
       currentView = 'routine';
     } else if (['home', 'tasks', 'expenses', 'routine', 'notes', 'settings'].includes(h)) {
       currentView = h;
