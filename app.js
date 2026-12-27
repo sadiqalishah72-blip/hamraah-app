@@ -27,7 +27,10 @@
     cart: `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="21" r="1"/><circle cx="19" cy="21" r="1"/><path d="M2.05 2.05h2l2.66 12.42a2 2 0 0 0 2 1.58h9.78a2 2 0 0 0 1.95-1.57l1.65-7.43H5.12"/></svg>`,
     rotate: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>`,
     sun: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>`,
-    moon: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`
+    moon: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`,
+    mic: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>`,
+    bell: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>`,
+    volume: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`
   };
 
   const NAV_ITEMS = [
@@ -371,6 +374,427 @@
   }
 
   // =========================================================================
+  //  Voice Reminders Engine (Urdu + English digits & word numbers + Speech)
+  // =========================================================================
+  const URDU_WORD_NUMS = {
+    'ڈیڑھ': 1.5, 'آدھا': 0.5, 'آدھے': 0.5, 'سوا': 1.25,
+    'ایک': 1, 'دو': 2, 'تین': 3, 'چار': 4, 'پانچ': 5, 'پانچوں': 5,
+    'چھ': 6, 'سات': 7, 'آٹھ': 8, 'نو': 9, 'دس': 10,
+    'گیارہ': 11, 'بارہ': 12, 'تیرہ': 13, 'چودہ': 14, 'پندرہ': 15,
+    'بیس': 20, 'پچیس': 25, 'تیس': 30, 'چالیس': 40, 'پینتالیس': 45,
+    'پچاس': 50, 'ساٹھ': 60,
+    'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5,
+    'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10,
+    'fifteen': 15, 'twenty': 20, 'thirty': 30, 'forty': 40, 'sixty': 60
+  };
+
+  let reminderTimers = new Map();
+  let reminderInterval = null;
+  let audioCtx = null;
+  let activeRecognition = null;
+  let isListeningMic = false;
+
+  function normalizeDigits(text) {
+    return String(text || '')
+      .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06F0))
+      .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
+  }
+
+  function parseVoiceReminder(rawText) {
+    const original = String(rawText || '').trim();
+    if (!original) return null;
+
+    const unitPattern = '(?:سیکنڈز?|سکنڈز?|سیکنڈ|سکنڈ|ثانیہ|ثانیے|منٹ|منٹس|گھنٹے|گھنٹہ|گھنٹوں|seconds?|secs?|minutes?|mins?|hours?|hrs?)';
+    const wordKeys = Object.keys(URDU_WORD_NUMS).sort((a, b) => b.length - a.length);
+    const wordAlt = wordKeys.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+
+    // Convert number words ONLY when immediately followed by a time unit
+    // so Urdu verbs like "کر دو" or "کہہ دو" are never turned into "کر 2"!
+    const normalized = normalizeDigits(original).replace(
+      new RegExp(`(^|\\s)(${wordAlt})(?=\\s+${unitPattern}(?:\\s|$|[،,۔.!?]))`, 'gi'),
+      (_, pre, word) => `${pre}${URDU_WORD_NUMS[word.toLowerCase()] ?? URDU_WORD_NUMS[word]}`
+    );
+
+    const patterns = [
+      // Urdu: "5 سیکنڈ بعد" / "5 سکنڈ کے بعد" / "5 منٹ میں"
+      { re: /(\d+(?:\.\d+)?)\s*(سیکنڈز?|سکنڈز?|سیکنڈ|سکنڈ|ثانیہ|ثانیے)\s*(?:کے\s*)?(بعد|میں)/i, mult: 1000, label: 'سیکنڈ' },
+      { re: /(\d+(?:\.\d+)?)\s*(منٹ|منٹس)\s*(?:کے\s*)?(بعد|میں)/i, mult: 60 * 1000, label: 'منٹ' },
+      { re: /(\d+(?:\.\d+)?)\s*(گھنٹے|گھنٹہ|گھنٹوں)\s*(?:کے\s*)?(بعد|میں)/i, mult: 60 * 60 * 1000, label: 'گھنٹے' },
+      // English: "5 seconds later/after/بعد"
+      { re: /(\d+(?:\.\d+)?)\s*(seconds?|secs?)\s*(?:later|after|from\s+now|بعد|میں)/i, mult: 1000, label: 'سیکنڈ' },
+      { re: /(\d+(?:\.\d+)?)\s*(minutes?|mins?)\s*(?:later|after|from\s+now|بعد|میں)/i, mult: 60 * 1000, label: 'منٹ' },
+      { re: /(\d+(?:\.\d+)?)\s*(hours?|hrs?)\s*(?:later|after|from\s+now|بعد|میں)/i, mult: 60 * 60 * 1000, label: 'گھنٹے' },
+      // English prefix: "in 5 seconds" / "after 10 mins"
+      { re: /(?:in|after)\s+(\d+(?:\.\d+)?)\s*(seconds?|secs?)\b/i, mult: 1000, label: 'سیکنڈ' },
+      { re: /(?:in|after)\s+(\d+(?:\.\d+)?)\s*(minutes?|mins?)\b/i, mult: 60 * 1000, label: 'منٹ' },
+      { re: /(?:in|after)\s+(\d+(?:\.\d+)?)\s*(hours?|hrs?)\b/i, mult: 60 * 60 * 1000, label: 'گھنٹے' }
+    ];
+
+    let delayMs = 0;
+    let matchedText = '';
+    let unitLabel = '';
+    let valueNum = 0;
+
+    for (const p of patterns) {
+      const m = normalized.match(p.re);
+      if (m) {
+        valueNum = parseFloat(m[1]);
+        delayMs = Math.round(valueNum * p.mult);
+        matchedText = m[0];
+        unitLabel = p.label;
+        break;
+      }
+    }
+
+    if (!delayMs || delayMs <= 0) return null;
+
+    // Clean the reminder message so spoken Urdu sounds warm and natural
+    let message = normalized
+      .replace(matchedText, ' ')
+      .replace(/^\s*(مجھے|ذرا|براہ\s*کرم|پلیز|please|remind\s*me\s*(?:to)?)\s*/gi, '')
+      .replace(/\s*(کے\s*(?:لیے|لئیے)\s*)?(کہو|کہنا|بتاؤ|بتانا|بولو|بولنا|یاد\s*دلاؤ|یاد\s*دلانا|یاد\s*دلا\s*دینا|کر\s*دینا)\s*[۔.!?]*$/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (!message) message = original;
+
+    let spokenMessage = message;
+    if (/^سونے$/i.test(message)) {
+      spokenMessage = 'سونے کا وقت ہو گیا ہے!';
+    } else if (/[\u0600-\u06FF]/.test(message)) {
+      spokenMessage = `یاد دہانی: ${message}`;
+    } else {
+      spokenMessage = `Reminder: ${message}`;
+    }
+
+    return {
+      delayMs,
+      valueNum,
+      unitLabel,
+      message,
+      spokenMessage,
+      remindAt: Date.now() + delayMs
+    };
+  }
+
+  function unlockAudioAndSpeech() {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) {
+        if (!audioCtx) audioCtx = new AC();
+        if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      }
+    } catch (_) {}
+    try {
+      if ('speechSynthesis' in window) {
+        window.speechSynthesis.getVoices();
+      }
+    } catch (_) {}
+  }
+
+  function playGentleChime() {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!audioCtx) audioCtx = new AC();
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      const now = audioCtx.currentTime;
+      [523.25, 659.25, 783.99].forEach((freq, i) => {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now + i * 0.14);
+        gain.gain.setValueAtTime(0.001, now + i * 0.14);
+        gain.gain.exponentialRampToValueAtTime(0.18, now + i * 0.14 + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.14 + 0.42);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(now + i * 0.14);
+        osc.stop(now + i * 0.14 + 0.45);
+      });
+    } catch (_) {}
+  }
+
+  function speakReminder(message) {
+    if (!('speechSynthesis' in window)) return;
+    try {
+      const synth = window.speechSynthesis;
+      const voices = synth.getVoices() || [];
+      const utterance = new SpeechSynthesisUtterance(message);
+      const hasUrduScript = /[\u0600-\u06FF]/.test(message);
+      const urduVoice = voices.find((v) => v.lang && v.lang.toLowerCase().startsWith('ur'));
+
+      if (urduVoice) {
+        utterance.voice = urduVoice;
+        utterance.lang = urduVoice.lang;
+      } else {
+        utterance.lang = hasUrduScript ? 'ur-PK' : 'en-US';
+      }
+      utterance.rate = 0.95;
+      utterance.pitch = 1.0;
+
+      synth.cancel();
+      synth.speak(utterance);
+    } catch (_) {}
+  }
+
+  function showBrowserNotification(title, body) {
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    try {
+      if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+        navigator.serviceWorker.ready.then((reg) => {
+          reg.showNotification(title, {
+            body,
+            icon: './icons/icon-192.png',
+            badge: './icons/icon-192.png',
+            dir: 'rtl',
+            lang: 'ur',
+            vibrate: [200, 100, 200]
+          });
+        }).catch(() => {});
+      } else {
+        new Notification(title, { body, icon: './icons/icon-192.png', dir: 'rtl', lang: 'ur' });
+      }
+    } catch (_) {}
+  }
+
+  function formatRemaining(ms) {
+    const totalSec = Math.max(0, Math.ceil(ms / 1000));
+    if (totalSec < 60) return `${totalSec} سیکنڈ`;
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    if (mins < 60) return `${mins}:${String(secs).padStart(2, '0')} منٹ`;
+    const hrs = Math.floor(mins / 60);
+    const remM = mins % 60;
+    return `${hrs} گھنٹہ ${remM} منٹ`;
+  }
+
+  function getActiveReminders() {
+    return (state.reminders || []).filter((r) => r && r.remindAt);
+  }
+
+  function ensureReminderTicker() {
+    const strip = document.getElementById('active-reminders-strip');
+    const active = getActiveReminders();
+    if (!active.length) {
+      if (reminderInterval) { clearInterval(reminderInterval); reminderInterval = null; }
+      if (strip) strip.innerHTML = '';
+      return;
+    }
+    if (reminderInterval) return;
+    reminderInterval = setInterval(() => {
+      const list = getActiveReminders();
+      if (!list.length) {
+        clearInterval(reminderInterval);
+        reminderInterval = null;
+        return;
+      }
+      renderActiveRemindersStrip();
+    }, 1000);
+  }
+
+  function renderActiveRemindersStrip() {
+    const strip = document.getElementById('active-reminders-strip');
+    if (!strip) return;
+    const active = getActiveReminders().sort((a, b) => a.remindAt - b.remindAt);
+    if (!active.length) {
+      strip.innerHTML = '';
+      return;
+    }
+    strip.innerHTML = active.map((r) => {
+      const leftMs = Math.max(0, r.remindAt - Date.now());
+      return `
+        <div class="reminder-bar">
+          <div class="reminder-bar-main">
+            <span>⏰</span>
+            <span class="truncate font-medium">${esc(r.message)}</span>
+          </div>
+          <div class="row-nowrap" style="gap:6px;flex-shrink:0;">
+            <span class="reminder-countdown" dir="ltr">${formatRemaining(leftMs)}</span>
+            <button type="button" class="icon-btn icon-btn-sm" data-action="cancel-reminder" data-id="${r.id}" aria-label="یاد دہانی منسوخ">✕</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function triggerReminder(reminder) {
+    if (reminderTimers.has(reminder.id)) {
+      clearTimeout(reminderTimers.get(reminder.id));
+      reminderTimers.delete(reminder.id);
+    }
+    state.reminders = (state.reminders || []).filter((r) => r.id !== reminder.id);
+    saveState();
+    renderActiveRemindersStrip();
+    ensureReminderTicker();
+
+    playGentleChime();
+    if (navigator.vibrate) try { navigator.vibrate([220, 100, 220]); } catch (_) {}
+    speakReminder(reminder.spokenMessage);
+    showBrowserNotification('ہمراہ — یاد دہانی', reminder.spokenMessage);
+
+    openModal({
+      title: '⏰ یاد دہانی کا وقت ہو گیا!',
+      bodyHTML: `
+        <div style="text-align:center;padding:8px 0;">
+          <div class="reminder-hero-icon">${ICONS.bell}</div>
+          <div class="text-lg font-bold" style="color:var(--fg);margin-bottom:6px;">${esc(reminder.spokenMessage)}</div>
+          <div class="text-xs muted">آپ نے کہا تھا: "${esc(reminder.rawText)}"</div>
+        </div>
+      `,
+      actions: [
+        {
+          label: 'دوبارہ سنیں',
+          className: 'btn btn-outline btn-sm',
+          onClick: () => {
+            unlockAudioAndSpeech();
+            playGentleChime();
+            speakReminder(reminder.spokenMessage);
+            return false;
+          }
+        },
+        {
+          label: '1 منٹ بعد',
+          className: 'btn btn-outline btn-sm',
+          onClick: () => {
+            createReminderFromParsed({
+              delayMs: 60000,
+              valueNum: 1,
+              unitLabel: 'منٹ',
+              message: reminder.message,
+              spokenMessage: reminder.spokenMessage,
+              remindAt: Date.now() + 60000
+            }, reminder.rawText);
+          }
+        },
+        { label: 'ٹھیک ہے', className: 'btn btn-primary btn-sm' }
+      ]
+    });
+  }
+
+  function armReminderTimer(reminder) {
+    if (reminderTimers.has(reminder.id)) {
+      clearTimeout(reminderTimers.get(reminder.id));
+    }
+    const remaining = reminder.remindAt - Date.now();
+    if (remaining <= 0) {
+      // Trigger immediately if overdue within last 5 minutes
+      if (remaining > -5 * 60 * 1000) {
+        setTimeout(() => triggerReminder(reminder), 300);
+      } else {
+        state.reminders = (state.reminders || []).filter((r) => r.id !== reminder.id);
+        saveState();
+      }
+      return;
+    }
+    const timer = setTimeout(() => triggerReminder(reminder), remaining);
+    reminderTimers.set(reminder.id, timer);
+  }
+
+  function createReminderFromParsed(parsed, rawText) {
+    if (!state.reminders) state.reminders = [];
+    const reminder = {
+      id: uid(),
+      rawText,
+      message: parsed.message,
+      spokenMessage: parsed.spokenMessage,
+      remindAt: parsed.remindAt
+    };
+    state.reminders.push(reminder);
+    saveState();
+    armReminderTimer(reminder);
+    renderActiveRemindersStrip();
+    ensureReminderTicker();
+    showToast(`⏰ ${parsed.valueNum} ${parsed.unitLabel} بعد یاد دہانی لگا دی گئی!`, '⏰');
+    return reminder;
+  }
+
+  function scheduleVoiceTask(taskText) {
+    unlockAudioAndSpeech();
+    const parsed = parseVoiceReminder(taskText);
+    if (!parsed) return false;
+    // Ask notification permission softly on user gesture if not yet decided
+    if ('Notification' in window && Notification.permission === 'default') {
+      try { Notification.requestPermission().catch(() => {}); } catch (_) {}
+    }
+    createReminderFromParsed(parsed, taskText);
+    return parsed;
+  }
+
+  function restoreScheduledReminders() {
+    if (!Array.isArray(state.reminders)) state.reminders = [];
+    [...state.reminders].forEach((r) => armReminderTimer(r));
+    renderActiveRemindersStrip();
+    ensureReminderTicker();
+  }
+
+  function startVoiceInput(targetInputId, formId) {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      showToast('آپ کے براؤزر میں مائیک سپورٹ نہیں — ٹائپ کر کے لکھیں', '!');
+      return;
+    }
+    if (isListeningMic && activeRecognition) {
+      try { activeRecognition.stop(); } catch (_) {}
+      return;
+    }
+
+    unlockAudioAndSpeech();
+    const recognition = new SR();
+    activeRecognition = recognition;
+    recognition.lang = 'ur-PK';
+    recognition.interimResults = false;
+    recognition.maxAlternatives = 1;
+
+    const setMicUI = (listening) => {
+      isListeningMic = listening;
+      document.querySelectorAll('[data-action="voice-input"]').forEach((btn) => {
+        btn.classList.toggle('listening', listening);
+        btn.setAttribute('aria-label', listening ? 'سن رہا ہوں، بند کریں' : 'آواز سے بولیں');
+      });
+    };
+
+    recognition.onstart = () => {
+      setMicUI(true);
+      showToast('بولیے... سن رہا ہوں', '🎤');
+    };
+
+    recognition.onresult = (event) => {
+      const spoken = event.results?.[0]?.[0]?.transcript?.trim();
+      if (!spoken) return;
+      const input = document.getElementById(targetInputId);
+      if (input) {
+        input.value = spoken;
+        const form = document.getElementById(formId);
+        if (form) {
+          form.requestSubmit ? form.requestSubmit() : form.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+        }
+      }
+    };
+
+    recognition.onerror = () => {
+      setMicUI(false);
+      showToast('آواز سمجھ نہیں آئی، دوبارہ کوشش کریں یا ٹائپ کریں', '!');
+    };
+
+    recognition.onend = () => {
+      setMicUI(false);
+      activeRecognition = null;
+    };
+
+    try {
+      recognition.start();
+    } catch (_) {
+      setMicUI(false);
+    }
+  }
+
+  // Warm up voices list asynchronously on supported browsers
+  if ('speechSynthesis' in window) {
+    try { window.speechSynthesis.addEventListener('voiceschanged', () => window.speechSynthesis.getVoices()); } catch (_) {}
+  }
+
+  // =========================================================================
   //  Shell & Routing
   // =========================================================================
   function renderShell() {
@@ -420,7 +844,8 @@
     else if (currentView === 'routine') html = renderRoutine();
     else if (currentView === 'notes') html = renderNotes();
     else if (currentView === 'settings') html = renderSettings();
-    main.innerHTML = `<div class="view-enter">${html}</div>`;
+    main.innerHTML = `<div id="active-reminders-strip" class="active-reminders-strip"></div><div class="view-enter">${html}</div>`;
+    renderActiveRemindersStrip();
   }
 
   // =========================================================================
@@ -494,9 +919,13 @@
 
         <section class="card card-compact">
           <form id="quick-task-form" class="form-row">
-            <input id="quick-task-input" class="input grow" type="text" placeholder="فوری کوئی کام لکھیں اور Enter دبائیں... (مثلاً: دوائی لانی ہے)" />
+            <div class="quick-add-row grow">
+              <input id="quick-task-input" class="input" type="text" placeholder="مثلاً: پانچ سکنڈ بعد مجھے سونے کے لیے کہو" />
+              <button type="button" class="mic-btn ${isListeningMic ? 'listening' : ''}" data-action="voice-input" data-input="quick-task-input" data-form="quick-task-form" aria-label="آواز سے بولیں" title="آواز سے یاد دہانی لگائیں">${ICONS.mic}</button>
+            </div>
             <button type="submit" class="btn btn-primary auto">شامل کریں</button>
           </form>
+          <div class="text-xs muted" style="margin-top:6px;">ٹپ: لکھ کر یا مائیک دبا کر کہیں "5 سیکنڈ بعد..." یا "پانچ منٹ بعد..." — وقت پر آواز کے ساتھ یاد دلایا جائے گا!</div>
         </section>
 
         <section class="grid grid-split">
@@ -587,7 +1016,10 @@
 
         <form id="add-task-form" class="card card-compact stack-sm">
           <div class="form-row">
-            <input id="task-title" class="input grow" type="text" placeholder="کام کی تفصیل لکھیں..." required />
+            <div class="quick-add-row grow">
+              <input id="task-title" class="input" type="text" placeholder="کام یا یاد دہانی لکھیں (مثلاً: 10 سیکنڈ بعد چائے بند کرو)..." required />
+              <button type="button" class="mic-btn ${isListeningMic ? 'listening' : ''}" data-action="voice-input" data-input="task-title" data-form="add-task-form" aria-label="آواز سے بولیں" title="آواز سے یاد دہانی لگائیں">${ICONS.mic}</button>
+            </div>
             <select id="task-category" class="select auto" style="min-width:120px;">
               ${TASK_CATEGORIES.map((c) => `<option value="${c}">${c}</option>`).join('')}
             </select>
@@ -1050,6 +1482,15 @@
         </div>
 
         <div class="card stack-sm">
+          <h2 class="text-base font-bold" style="margin:0;">آواز والی یاد دہانی (ٹیسٹ کریں)</h2>
+          <p class="text-xs muted" style="margin:0;">کسی بھی کام میں <strong>"5 سیکنڈ بعد..."</strong>، <strong>"پانچ سکنڈ بعد..."</strong> یا <strong>"10 منٹ بعد..."</strong> لکھیں یا مائیک دبا کر بولیں — وقت ہونے پر ایپ گھنٹی اور آواز کے ساتھ یاد دلائے گی۔</p>
+          <div class="row-wrap">
+            <button type="button" class="btn btn-outline btn-sm" data-action="test-voice">${ICONS.volume}<span>آواز اور گھنٹی ٹیسٹ کریں</span></button>
+            <button type="button" class="btn btn-primary btn-sm" data-action="quick-test-5s">5 سیکنڈ کا ٹیسٹ یاد دہانی</button>
+          </div>
+        </div>
+
+        <div class="card stack-sm">
           <h2 class="text-base font-bold" style="margin:0;">تھیم (لائٹ / ڈارک)</h2>
           <div class="row-wrap">
             ${[
@@ -1115,6 +1556,28 @@
       case 'open-tasbih': routineSubTab = 'tasbih'; navigate('routine'); break;
       case 'install-app': triggerInstall(); break;
       case 'set-theme': applyTheme(value); renderMain(); showToast('تھیم تبدیل ہو گئی'); break;
+      case 'voice-input': startVoiceInput(target.dataset.input, target.dataset.form); break;
+      case 'cancel-reminder': {
+        if (reminderTimers.has(id)) {
+          clearTimeout(reminderTimers.get(id));
+          reminderTimers.delete(id);
+        }
+        state.reminders = (state.reminders || []).filter((r) => r.id !== id);
+        saveState();
+        renderActiveRemindersStrip();
+        ensureReminderTicker();
+        showToast('یاد دہانی منسوخ ہو گئی', '•');
+        break;
+      }
+      case 'test-voice':
+        unlockAudioAndSpeech();
+        playGentleChime();
+        speakReminder('السلام علیکم! آپ کی آواز والی یاد دہانی بالکل درست کام کر رہی ہے۔');
+        showToast('گھنٹی اور آواز چلا دی گئی', '🔊');
+        break;
+      case 'quick-test-5s':
+        scheduleVoiceTask('5 سیکنڈ بعد مجھے سونے کے لیے کہو');
+        break;
       case 'toggle-task': {
         const t = state.tasks.find((x) => x.id === id);
         if (t) { t.done = !t.done; saveState(); showToast(t.done ? 'شاباش! کام مکمل ہو گیا' : 'کام باقی فہرست میں آ گیا'); renderMain(); }
@@ -1252,7 +1715,10 @@
       const title = input.value.trim();
       if (!title) return;
       state.tasks.unshift({ id: uid(), title, category: 'ذاتی', priority: 'عام', done: false, time: '', date: todayKey() });
-      saveState(); showToast('نیا کام شامل ہو گیا'); renderMain();
+      saveState();
+      const scheduled = scheduleVoiceTask(title);
+      if (!scheduled) showToast('نیا کام شامل ہو گیا');
+      renderMain();
     } else if (id === 'add-task-form') {
       e.preventDefault();
       const title = document.getElementById('task-title').value.trim();
@@ -1264,7 +1730,10 @@
         time: document.getElementById('task-time').value,
         done: false, date: todayKey()
       });
-      saveState(); showToast('کام شامل کر دیا گیا'); renderMain();
+      saveState();
+      const scheduled = scheduleVoiceTask(title);
+      if (!scheduled) showToast('کام شامل کر دیا گیا');
+      renderMain();
     } else if (id === 'add-tx-form') {
       e.preventDefault();
       const amount = Number(document.getElementById('tx-amount').value);
@@ -1419,6 +1888,7 @@
   applyInitialHash();
   renderShell();
   renderMain();
+  restoreScheduledReminders();
   refreshInstallUI();
   registerSW();
 })();
